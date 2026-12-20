@@ -3,42 +3,41 @@ package handler
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/zenkiet/bundle-pilot/internal/gen/gatewayv1"
 )
 
-func (rt *Router) ListHistory(_ context.Context, req *connect.Request[gatewayv1.ListHistoryRequest]) (*connect.Response[gatewayv1.ListHistoryResponse], error) {
+func (rt *Router) ListHistory(_ context.Context, req *gatewayv1.ListHistoryRequest) (*gatewayv1.ListHistoryResponse, error) {
 	revs, err := rt.cat.History()
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
-	limit := int(req.Msg.Limit)
+	limit := int(req.Limit)
 	if limit > 0 && limit < len(revs) {
-		revs = revs[:limit] // newest first
+		revs = revs[:limit]
 	}
 	out := &gatewayv1.ListHistoryResponse{}
 	for _, r := range revs {
 		rev := &gatewayv1.Revision{Id: r.ID, At: timestamppb.New(r.At), By: r.By, Note: r.Note}
-		if req.Msg.Configs {
+		if req.Configs {
 			rev.Config = r.Config
 		}
 		out.Revisions = append(out.Revisions, rev)
 	}
-	return connect.NewResponse(out), nil
+	return out, nil
 }
 
-func (rt *Router) GetRevision(_ context.Context, req *connect.Request[gatewayv1.GetRevisionRequest]) (*connect.Response[gatewayv1.GetRevisionResponse], error) {
-	pb, err := rt.cat.Revision(req.Msg.Id)
+func (rt *Router) GetRevision(_ context.Context, req *gatewayv1.GetRevisionRequest) (*gatewayv1.GetRevisionResponse, error) {
+	pb, err := rt.cat.Revision(req.Id)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("no revision %q", req.Msg.Id))
+		return nil, connect.Errorf(connect.CodeNotFound, "no revision %q", req.Id)
 	case err != nil:
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
-	return connect.NewResponse(&gatewayv1.GetRevisionResponse{Config: pb}), nil
+	return &gatewayv1.GetRevisionResponse{Config: pb}, nil
 }

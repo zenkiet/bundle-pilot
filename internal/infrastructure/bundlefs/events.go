@@ -38,20 +38,24 @@ func (s *Source) loadEvents() {
 	s.events.list = s.events.list[max(0, len(s.events.list)-keepEvents):]
 }
 
-// Record's ids are Unix milliseconds raised past the previous id, so they keep growing across
-// restarts.
-func (s *Source) Record(e domain.Event) {
+func (s *Source) Record(es ...domain.Event) {
+	if len(es) == 0 {
+		return
+	}
 	s.events.mu.Lock()
 	defer s.events.mu.Unlock()
-	e.At = time.Now().UTC()
-	e.ID = e.At.UnixMilli()
-	last := len(s.events.list) - 1
-	if last >= 0 {
-		e.ID = max(e.ID, s.events.list[last].ID+1)
+	now := time.Now().UTC()
+	var nextID int64
+	if last := len(s.events.list) - 1; last >= 0 {
+		nextID = s.events.list[last].ID + 1
 	}
-	s.events.list = append(s.events.list, e)
+	for _, e := range es {
+		e.At = now
+		e.ID = max(now.UnixMilli(), nextID)
+		nextID = e.ID + 1
+		s.events.list = append(s.events.list, e)
+	}
 	s.events.list = s.events.list[max(0, len(s.events.list)-keepEvents):]
-	// The whole file is rewritten: a few hundred lines, on an admin action or a bucket sync.
 	err := mirror.Replace(s.root, eventsFile, 0o600, func(f *os.File) (time.Time, error) {
 		w := bufio.NewWriter(f)
 		for _, e := range s.events.list {

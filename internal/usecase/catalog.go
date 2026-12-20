@@ -17,9 +17,7 @@ import (
 	"github.com/zenkiet/bundle-pilot/internal/gen/configv1"
 )
 
-// Source is where bundles and config.pb are stored; bundlefs implements it.
 type Source interface {
-	// Stamp changes whenever something Load reads changes.
 	Stamp() uint64
 	Load() (domain.Inventory, error)
 	ReadConfig() (*configv1.Config, error)
@@ -30,20 +28,25 @@ type Source interface {
 	DeleteBundle(ctx context.Context, name string) error
 	SyncState() (at time.Time, objects int, lastErr string)
 	CheckSource(ctx context.Context, src domain.Source) (zips, ignored, wouldRemove []string, err error)
-	Record(e domain.Event)
+	Record(es ...domain.Event)
 	Events(after int64, limit int) []domain.Event
 	TokenUsed(name string, now time.Time)
 	TokensUsed() map[string]time.Time
+	Close() error
 }
 
-var errFirstAdmin = errors.New("finish setup first: save a config that sets the admin username and password")
+var (
+	errAdminRequired = errors.New("admin account required: set auth username and password")
+	ErrDefaultBundle = errors.New("default bundle")
+)
 
-// Catalog holds the served snapshot; every stored change goes through it and ends with a reload.
 type Catalog struct {
 	src       Source
 	log       *slog.Logger
-	reloading sync.Mutex // one reload at a time
-	writing   sync.Mutex // one config update at a time
+	reloading sync.Mutex
+	writing   sync.Mutex
+	notifyMu  sync.Mutex
+	changed   chan struct{}
 	seen      atomic.Uint64
 	retry     atomic.Bool
 	reloads   atomic.Uint64
@@ -52,7 +55,21 @@ type Catalog struct {
 }
 
 func NewCatalog(src Source, log *slog.Logger) *Catalog {
-	return &Catalog{src: src, log: log}
+	return &Catalog{src: src, log: log, changed: make(chan struct{})}
+}
+
+func (c *Catalog) Changed() <-chan struct{} {
+	c.notifyMu.Lock()
+	ch := c.changed
+	c.notifyMu.Unlock()
+	return ch
+}
+
+func (c *Catalog) notify() {
+	c.notifyMu.Lock()
+	close(c.changed)
+	c.changed = make(chan struct{})
+	c.notifyMu.Unlock()
 }
 
 func (c *Catalog) Current() *domain.Snapshot { return c.cur.Load() }
@@ -96,10 +113,8 @@ func (c *Catalog) UpdateConfig(by, note string, edit func(cur *configv1.Config) 
 	if err != nil {
 		return "", err
 	}
-	// The first save ends setup and the setup token with it: without an admin account the
-	// admin API would be left open to anyone.
-	if firstSave && next.GetAuth().GetUsername() == "" {
-		return "", errFirstAdmin
+	if next.GetAuth().GetUsername() == "" {
+		return "", errAdminRequired
 	}
 	domain.HashAuth(next)
 	rev, err := c.src.WriteConfig(next, by, note)
@@ -126,10 +141,21 @@ func (c *Catalog) PutBundle(ctx context.Context, name string, r io.Reader) (file
 }
 
 func (c *Catalog) DeleteBundle(ctx context.Context, name string) error {
+	c.writing.Lock()
+	defer c.writing.Unlock()
+	if c.Current().Default.Version == name {
+		return ErrDefaultBundle
+	}
 	if err := c.src.DeleteBundle(ctx, name); err != nil {
 		return err
 	}
 	return c.Reload()
+}
+
+func (c *Catalog) Close() error {
+	c.reloading.Lock()
+	defer c.reloading.Unlock()
+	return c.src.Close()
 }
 
 func (c *Catalog) SyncState() (at time.Time, objects int, lastErr string) { return c.src.SyncState() }
@@ -142,7 +168,13 @@ func (c *Catalog) TokenUsed(name string, now time.Time) { c.src.TokenUsed(name, 
 
 func (c *Catalog) TokensUsed() map[string]time.Time { return c.src.TokensUsed() }
 
-func (c *Catalog) Record(e domain.Event) { c.src.Record(e) }
+func (c *Catalog) Record(es ...domain.Event) {
+	if len(es) == 0 {
+		return
+	}
+	c.src.Record(es...)
+	c.notify()
+}
 
 // Events is oldest first; after 0 gives the newest.
 func (c *Catalog) Events(after int64, limit int) []domain.Event { return c.src.Events(after, limit) }
@@ -177,10 +209,15 @@ func (c *Catalog) reload() error {
 	}
 	snap := domain.NewSnapshot(inv, time.Now(), prevDefault)
 	c.cur.Store(snap)
-	if prev != nil { // the first load only learns them, so a restart repeats none
-		c.recordMissing("issue", snap, prev)
-		c.recordMissing("issue_cleared", prev, snap)
+	if prev != nil {
+		var batch []domain.Event
+		batch = appendMissing(batch, "issue", snap, prev)
+		batch = appendMissing(batch, "issue_cleared", prev, snap)
+		if len(batch) > 0 {
+			c.src.Record(batch...)
+		}
 	}
+	c.notify()
 	for _, e := range snap.Errors {
 		c.log.Error(e.Text, "code", e.Code)
 	}
@@ -205,8 +242,7 @@ func (c *Catalog) reload() error {
 	return nil
 }
 
-// recordMissing matches issues on what they are about, not on their text, which may change.
-func (c *Catalog) recordMissing(kind string, from, other *domain.Snapshot) {
+func appendMissing(dst []domain.Event, kind string, from, other *domain.Snapshot) []domain.Event {
 	key := func(i domain.Issue) domain.Issue {
 		return domain.Issue{Code: i.Code, Rule: i.Rule, Bundle: i.Bundle, Token: i.Token}
 	}
@@ -218,9 +254,10 @@ func (c *Catalog) recordMissing(kind string, from, other *domain.Snapshot) {
 		if seen[key(i)] {
 			continue
 		}
-		seen[key(i)] = true // once per key
-		c.src.Record(domain.Event{Kind: kind, Code: i.Code, Rule: i.Rule, Bundle: i.Bundle, Token: i.Token, Reason: i.Reason})
+		seen[key(i)] = true
+		dst = append(dst, domain.Event{Kind: kind, Code: i.Code, Rule: i.Rule, Bundle: i.Bundle, Token: i.Token, Reason: i.Reason})
 	}
+	return dst
 }
 
 // Watch retries a failure that may clear by itself, backing off up to a minute.

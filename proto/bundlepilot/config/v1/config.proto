@@ -8,7 +8,8 @@ option go_package = "github.com/zenkiet/bundle-pilot/internal/gen/configv1;confi
 
 // Config is config.pb: rules are checked top to bottom, then the backend table, then the default.
 message Config {
-  string schema = 1 [json_name = "$schema"];
+  reserved 1;
+  reserved "schema";
   Source source = 2;
   // MM.dd.YYYY by default.
   string date_format = 3;

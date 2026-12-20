@@ -68,7 +68,8 @@ func (c Config) Token(secret string) (found Token, ok bool) {
 }
 
 func Allows(have, need string) bool {
-	return slices.Index(scopes, have) >= slices.Index(scopes, need)
+	h, n := slices.Index(scopes, have), slices.Index(scopes, need)
+	return h >= 0 && n >= 0 && h >= n
 }
 
 func parseTokens(ts []*configv1.Token) ([]Token, error) {

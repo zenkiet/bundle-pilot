@@ -184,17 +184,7 @@ func NewSnapshot(inv Inventory, now time.Time, prevDefault string) *Snapshot {
 			s.bundles[b.Version] = b
 		}
 	}
-	// Oldest first, so the newest owner wins. Pages stay with their bundle so a removed page never
-	// comes back, and ngsw.json too: its 404 retires Angular's service worker.
-	for _, b := range slices.Backward(s.order) {
-		for rel, a := range b.files {
-			if path.Ext(rel) != ".html" && rel != "/ngsw.json" {
-				s.fallback[rel] = owned{a, b}
-			}
-		}
-	}
 	s.pickDefault(inv.Config.Default, prevDefault)
-	// One mount path serves every bundle: one built for another <base href> would 404 on its files.
 	for _, b := range s.order {
 		if s.bundles[b.Version] != nil && b.base != s.Default.base {
 			delete(s.bundles, b.Version)
@@ -206,13 +196,17 @@ func NewSnapshot(inv Inventory, now time.Time, prevDefault string) *Snapshot {
 			})
 		}
 	}
-	s.Issues = s.Config.Backend.validate(s.Config.Dates, s.unserved, now, s.Issues)
-	if s.Config.Auth.Username == "" && s.Setup == "" {
-		s.Issues = append(s.Issues, Issue{
-			Code: "no_password",
-			Text: "no admin password: anyone who reaches /__gateway/ can change the config",
-		})
+	for _, b := range slices.Backward(s.order) {
+		if b.base != s.Default.base {
+			continue
+		}
+		for rel, a := range b.files {
+			if path.Ext(rel) != ".html" && rel != "/ngsw.json" {
+				s.fallback[rel] = owned{a, b}
+			}
+		}
 	}
+	s.Issues = s.Config.Backend.validate(s.Config.Dates, s.unserved, now, s.Issues)
 	s.Issues = append(s.Issues, tokenIssues(s.Config.Tokens, now)...)
 	keys := map[string]string{}
 	for i := range s.Config.Rules {
@@ -251,8 +245,9 @@ func NewSnapshot(inv Inventory, now time.Time, prevDefault string) *Snapshot {
 				Text: fmt.Sprintf("rule %s: same conditions as rule %s, never matches", r.ID, first),
 				Rule: r.ID,
 			})
+		} else {
+			keys[r.key] = r.ID
 		}
-		keys[r.key] = r.ID
 	}
 	s.BasePath = s.Default.base
 	return s
@@ -364,6 +359,9 @@ func (s *Snapshot) Explain(f Facts, now time.Time) (b *Bundle, via string, why [
 }
 
 func (s *Snapshot) decide(f Facts, now time.Time, why *[]Skip) (*Bundle, string, error) {
+	if len(s.order) == 0 {
+		return nil, "", errors.New("no bundle deployed yet")
+	}
 	native, hasNative := f["native"]
 	serving := func(v string) *Bundle {
 		if b := s.bundles[v]; b != nil && (!hasNative || b.runs(native)) {

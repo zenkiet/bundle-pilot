@@ -5,27 +5,34 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 
-	"rsc.io/qr"
-
-	"github.com/zenkiet/bundle-pilot/internal/domain"
 	"github.com/zenkiet/bundle-pilot/internal/env"
-	"github.com/zenkiet/bundle-pilot/internal/gen/configv1"
 	"github.com/zenkiet/bundle-pilot/internal/handler"
 	"github.com/zenkiet/bundle-pilot/internal/infrastructure/bundlefs"
 	"github.com/zenkiet/bundle-pilot/internal/usecase"
 )
 
+const usage = "usage: gateway [check [DIST] | setup [-url URL] [DIST] | health | version | help]"
+
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "-v", "--version":
+			fmt.Println(handler.Version())
+			return
+		case "help", "-h", "--help":
+			fmt.Println(usage)
+			return
+		}
+	}
 	cfg, err := env.Load(os.Getenv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -35,12 +42,13 @@ func main() {
 		switch os.Args[1] {
 		case "check":
 			os.Exit(check(cfg, os.Args[2:]))
-		case "import":
-			os.Exit(importConfig(cfg, os.Args[2:]))
 		case "setup":
 			os.Exit(setup(cfg, os.Args[2:]))
 		case "health":
 			os.Exit(health(cfg))
+		default:
+			fmt.Fprintf(os.Stderr, "unknown command %q\n%s\n", os.Args[1], usage)
+			os.Exit(2)
 		}
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
@@ -51,35 +59,33 @@ func main() {
 }
 
 func run(cfg env.Config, log *slog.Logger) error {
-	if err := os.MkdirAll(cfg.Dist, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.Dist, 0o750); err != nil {
 		return err
 	}
 	cat, err := catalog(cfg, log)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = cat.Close() }()
 	if err := cat.Reload(); err != nil {
 		return fmt.Errorf("load %s: %w", cfg.Dist, err)
 	}
 	if t := cat.Current().Setup; t != "" {
-		// no LOG_LEVEL hides Error
-		log.Error("first-run setup: enter this token in the Bundle Pilot app (gateway setup shows it with a QR), or send it as X-Setup-Token with UpdateConfig", "token", t)
+		log.Error("first-run setup: enter this token in the Bundle Pilot app (gateway setup shows the link), or send it as X-Setup-Token with UpdateConfig", "token", t)
 	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go cat.Watch(ctx, 5*time.Second)
+	wg.Go(func() { cat.Watch(ctx, 5*time.Second) })
 
-	h := handler.New(cat, cfg.Origins, log, ctx.Done())
-	var draining atomic.Bool
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
 	srv := &http.Server{
-		Addr: cfg.Addr,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if draining.Load() && r.URL.Path == "/healthz" {
-				http.Error(w, "draining", http.StatusServiceUnavailable)
-				return
-			}
-			h.ServeHTTP(w, r)
-		}),
+		Addr:              cfg.Addr,
+		Handler:           handler.New(cat, cfg.Origins, log, ctx.Done()),
+		Protocols:         &protocols,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       time.Minute,
 		WriteTimeout:      time.Minute,
@@ -97,9 +103,9 @@ func run(cfg env.Config, log *slog.Logger) error {
 	case <-ctx.Done():
 	}
 	stop()
-	draining.Store(true)
-	// ponytail: a fixed lame duck that outlasts a 2 s health probe; make it a flag if probes differ.
-	time.Sleep(6 * time.Second)
+	if cfg.ShutdownDelay > 0 {
+		time.Sleep(cfg.ShutdownDelay)
+	}
 	drain, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(drain); !errors.Is(err, context.DeadlineExceeded) {
@@ -114,10 +120,12 @@ func check(cfg env.Config, args []string) int {
 		cfg.Dist = args[0]
 	}
 	cat, err := catalog(cfg, slog.New(slog.DiscardHandler))
-	if err == nil {
-		err = cat.Reload()
-	}
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	defer func() { _ = cat.Close() }()
+	if err := cat.Reload(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return 1
 	}
@@ -134,52 +142,6 @@ func check(cfg env.Config, args []string) int {
 		return 1
 	}
 	return 0
-}
-
-func importConfig(cfg env.Config, args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: gateway import config.json [DIST]")
-		return 2
-	}
-	if len(args) > 1 {
-		cfg.Dist = args[1]
-	}
-	if err := writeImported(args[0], cfg.Dist); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		return 1
-	}
-	fmt.Printf("wrote %s/config.pb\n", cfg.Dist)
-	return 0
-}
-
-// writeImported keeps the stored admin account and secrets the JSON leaves out, like UpdateConfig.
-func writeImported(file, dist string) error {
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return err
-	}
-	pb, err := domain.DecodeConfig(data, true)
-	if err != nil {
-		return err
-	}
-	src, err := bundlefs.New(dist, slog.New(slog.NewTextHandler(os.Stderr, nil)), nil)
-	if err != nil {
-		return err
-	}
-	cur, err := src.ReadConfig()
-	if errors.Is(err, fs.ErrNotExist) {
-		cur, err = &configv1.Config{}, nil
-	}
-	if err != nil {
-		return err
-	}
-	domain.KeepStored(pb, cur)
-	if _, err := domain.ParseConfig(pb); err != nil {
-		return err
-	}
-	domain.HashAuth(pb)
-	_, err = src.WriteConfig(pb, "cli", "")
-	return err
 }
 
 func setup(cfg env.Config, args []string) int {
@@ -200,39 +162,11 @@ func setup(cfg env.Config, args []string) int {
 	if *addr != "" {
 		query = "url=" + url.QueryEscape(*addr) + "&" + query
 	}
-	link := "bundlepilot://add?" + query
 	fmt.Println("token:", token)
-	fmt.Println("link: ", link)
-	info, err := os.Stdout.Stat()
-	if err == nil && info.Mode()&os.ModeCharDevice != 0 { // a terminal, not a pipe
-		printQR(link)
-	}
+	fmt.Println("link: ", "bundlepilot://add?"+query)
 	return 0
 }
 
-// printQR draws two module rows per line, inside the 2-module border scanners need.
-func printQR(text string) {
-	code, err := qr.Encode(text, qr.L)
-	if err != nil {
-		return
-	}
-	blocks := [4]string{" ", "▀", "▄", "█"}
-	bit := func(x, y int) int {
-		if code.Black(x, y) { // false outside the code, which draws the border
-			return 1
-		}
-		return 0
-	}
-	for y := -2; y < code.Size+2; y += 2 {
-		line := "\x1b[30;47m" // black on white, whatever the terminal's theme
-		for x := -2; x < code.Size+2; x++ {
-			line += blocks[bit(x, y)+2*bit(x, y+1)]
-		}
-		fmt.Println(line + "\x1b[0m")
-	}
-}
-
-// health serves HEALTHCHECK in images without curl.
 func health(cfg env.Config) int {
 	client := &http.Client{Timeout: 2 * time.Second}
 	res, err := client.Get("http://127.0.0.1" + cfg.Addr + "/healthz")

@@ -3,7 +3,7 @@ services:
     build: .
     ports:
       - "8080:8080"
-    stop_grace_period: 15s
+    stop_grace_period: 20s
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

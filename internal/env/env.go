@@ -9,20 +9,31 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
-	Addr      string            // ":" + PORT, default :8080
-	Dist      string            // DIST, default ./dist
-	LogLevel  slog.Level        // LOG_LEVEL, default info
-	BundleKey ed25519.PublicKey // BUNDLE_PUBKEY; when set, only signed bundles load
-	Origins   []string          // CORS_ORIGINS, the app's by default
+	Addr          string
+	Dist          string
+	LogLevel      slog.Level
+	BundleKey     ed25519.PublicKey
+	Origins       []string
+	ShutdownDelay time.Duration
 }
 
 func Load(getenv func(string) string) (Config, error) {
 	env := func(key, fallback string) string { return cmp.Or(strings.TrimSpace(getenv(key)), fallback) }
-	cfg := Config{Addr: ":" + env("PORT", "8080"), Dist: env("DIST", "./dist")}
+	port := env("PORT", "8080")
+	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+		return Config{}, fmt.Errorf("PORT: %q is not a port between 1 and 65535", port)
+	}
+	delay, err := time.ParseDuration(env("SHUTDOWN_DELAY", "6s"))
+	if err != nil || delay < 0 {
+		return Config{}, fmt.Errorf("SHUTDOWN_DELAY: want a non-negative duration like 6s or 0s")
+	}
+	cfg := Config{Addr: ":" + port, Dist: env("DIST", "./dist"), ShutdownDelay: delay}
 	if err := cfg.LogLevel.UnmarshalText([]byte(env("LOG_LEVEL", "info"))); err != nil {
 		return cfg, fmt.Errorf("LOG_LEVEL: want debug, info, warn or error")
 	}

@@ -25,7 +25,7 @@ type Store struct {
 	prefix string
 }
 
-func New(src domain.Source) (*Store, error) {
+func New(ctx context.Context, src domain.Source) (*Store, error) {
 	opts := []func(*config.LoadOptions) error{
 		config.WithRegion(src.Region),
 		config.WithLogger(logging.Nop{}),
@@ -36,13 +36,13 @@ func New(src domain.Source) (*Store, error) {
 		keys := credentials.NewStaticCredentialsProvider(src.AccessKeyID, src.SecretAccessKey, "")
 		opts = append(opts, config.WithCredentialsProvider(keys))
 	}
-	cfg, err := config.LoadDefaultConfig(context.Background(), opts...)
+	cfg, err := config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		if src.Endpoint != "" {
-			o.BaseEndpoint = aws.String(src.Endpoint)
+			o.BaseEndpoint = new(src.Endpoint)
 			o.UsePathStyle = true
 		}
 	})
@@ -69,7 +69,7 @@ func (s *Store) List(ctx context.Context) ([]mirror.Object, error) {
 }
 
 func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
-	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &s.bucket, Key: aws.String(s.prefix + key)})
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &s.bucket, Key: new(s.prefix + key)})
 	if err != nil {
 		return nil, err
 	}
@@ -77,13 +77,13 @@ func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 }
 
 func (s *Store) Put(ctx context.Context, key string, body io.ReadSeeker, size int64) (time.Time, error) {
-	k := aws.String(s.prefix + key)
+	k := new(s.prefix + key)
 	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:        &s.bucket,
 		Key:           k,
 		Body:          body,
-		ContentLength: aws.Int64(size),
-		ContentType:   aws.String("application/zip"),
+		ContentLength: new(size),
+		ContentType:   new("application/zip"),
 	})
 	if err != nil {
 		return time.Time{}, err
@@ -96,6 +96,6 @@ func (s *Store) Put(ctx context.Context, key string, body io.ReadSeeker, size in
 }
 
 func (s *Store) Delete(ctx context.Context, key string) error {
-	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.bucket, Key: aws.String(s.prefix + key)})
+	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.bucket, Key: new(s.prefix + key)})
 	return err
 }

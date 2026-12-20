@@ -8,7 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 	"golang.org/x/time/rate"
 
 	"github.com/zenkiet/bundle-pilot/internal/gen/gatewayv1/gatewayv1connect"
@@ -18,39 +19,52 @@ import (
 const maxRequest = 1 << 20
 
 type Router struct {
-	cat      *usecase.Catalog
-	log      *slog.Logger
-	stop     <-chan struct{} // closed on drain, which ends watches
-	mu       sync.Mutex      // guards byVia, byBundle and traffic
-	byVia    map[string]uint64
-	byBundle map[string]uint64
-	traffic  traffic
-	logins   logins
+	cat       *usecase.Catalog
+	log       *slog.Logger
+	stop      <-chan struct{}
+	started   time.Time
+	verifying chan struct{}
+	mu        sync.Mutex
+	byVia     map[string]uint64
+	byBundle  map[string]uint64
+	traffic   traffic
+	logins    logins
 }
 
 func New(cat *usecase.Catalog, origins []string, log *slog.Logger, stop <-chan struct{}) http.Handler {
 	rt := &Router{
-		cat:      cat,
-		log:      log,
-		stop:     stop,
-		byVia:    map[string]uint64{},
-		byBundle: map[string]uint64{},
-		traffic:  traffic{byBundle: map[string]*[60]uint64{}, byVia: map[string]*[60]uint64{}},
-		logins:   logins{m: map[netip.Prefix]*rate.Limiter{}},
+		cat:       cat,
+		log:       log,
+		stop:      stop,
+		started:   time.Now(),
+		verifying: make(chan struct{}, 2),
+		byVia:     map[string]uint64{},
+		byBundle:  map[string]uint64{},
+		traffic:   traffic{byBundle: map[string]*[60]uint64{}, byVia: map[string]*[60]uint64{}},
+		logins:    logins{m: map[netip.Prefix]*rate.Limiter{}},
 	}
-	api, rpc := gatewayv1connect.NewGatewayServiceHandler(rt,
-		connect.WithInterceptors(authInterceptor{rt: rt}),
-		connect.WithReadMaxBytes(maxRequest),
+	srv := connect.NewServer(rt.authInterceptor)
+	gatewayv1connect.RegisterGatewayServiceHandler(srv, rt)
+	rpcMux := http.NewServeMux()
+	connecthttp.Mount(rpcMux, srv,
+		connecthttp.WithReadMaxBytes(maxRequest),
+		connecthttp.WithCompressMinBytes(1024),
 	)
-	rpc = http.StripPrefix("/__gateway", rpc)
+	rpc := http.StripPrefix("/__gateway", rpcMux)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case <-rt.stop:
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+		default:
+		}
+	})
 	mux.HandleFunc("POST /__gateway/data", rt.data)
 	mux.HandleFunc("GET /__gateway/bundles/{name}", rt.getBundle)
 	mux.HandleFunc("GET /__gateway/bundles/{version}/{path...}", rt.getBundleFile)
 	mux.HandleFunc("PUT /__gateway/bundles/{name}", rt.auth("upload", rt.putBundle))
 	mux.HandleFunc("DELETE /__gateway/bundles/{name}", rt.auth("admin", rt.deleteBundle))
-	mux.Handle("POST /__gateway"+api, rpc) // Connect calls are POSTs
+	mux.Handle("POST /__gateway/"+gatewayv1connect.GatewayServiceName+"/", rpc)
 	mux.HandleFunc("POST /__gateway"+gatewayv1connect.GatewayServiceWatchProcedure, func(w http.ResponseWriter, r *http.Request) {
 		// A watch outlives the server's read and write timeouts.
 		rc := http.NewResponseController(w)

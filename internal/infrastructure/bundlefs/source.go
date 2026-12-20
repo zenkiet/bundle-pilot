@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,9 +43,10 @@ type Source struct {
 	cache      map[string]zipped // the last load, by version
 	haveConfig bool              // a config.pb has loaded since start
 	setup      string            // the first-run token while config.pb is missing
-	active     domain.Source     // the source the mirror runs for
+	active     domain.Source
 	mirror     atomic.Pointer[mirror.Mirror]
 	stop       context.CancelFunc
+	mirrorWG   sync.WaitGroup
 	events     events
 	used       tokenUse
 }
@@ -87,6 +89,9 @@ func (s *Source) Load() (domain.Inventory, error) {
 	var err error
 	if inv.Config, err = s.loadConfig(&inv); err != nil {
 		return inv, err
+	}
+	if inv.Setup == "" {
+		s.pruneTokenUse(inv.Config.Tokens)
 	}
 	if err := s.applySource(inv.Config.Source); err != nil {
 		inv.Errors = append(inv.Errors, domain.Issue{
@@ -185,6 +190,7 @@ func (s *Source) applySource(src domain.Source) error {
 	}
 	if s.stop != nil {
 		s.stop()
+		s.mirrorWG.Wait()
 		s.stop = nil
 		s.mirror.Store(nil)
 	}
@@ -193,7 +199,9 @@ func (s *Source) applySource(src domain.Source) error {
 	if src.Type == "" {
 		return nil
 	}
-	store, err := s3.New(src)
+	initCtx, initCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	store, err := s3.New(initCtx, src)
+	initCancel()
 	if err != nil {
 		s.active = domain.Source{}
 		return err
@@ -201,7 +209,7 @@ func (s *Source) applySource(src domain.Source) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := mirror.New(store, filepath.Join(s.root.Name(), versionsDir), src.String(), s.log, s.synced)
 	first := ctx
-	if len(s.cache) > 0 { // a slow bucket must not hold up reloads and saves; Run fetches the rest
+	if len(s.cache) > 0 {
 		var stop context.CancelFunc
 		first, stop = context.WithTimeout(ctx, 20*time.Second)
 		defer stop()
@@ -209,8 +217,18 @@ func (s *Source) applySource(src domain.Source) error {
 	_ = m.Sync(first)
 	s.mirror.Store(m)
 	s.stop = cancel
-	go m.Run(ctx, src.Poll)
+	s.mirrorWG.Go(func() { m.Run(ctx, src.Poll) })
 	return nil
+}
+
+func (s *Source) Close() error {
+	if s.stop != nil {
+		s.stop()
+		s.mirrorWG.Wait()
+		s.stop = nil
+		s.mirror.Store(nil)
+	}
+	return s.root.Close()
 }
 
 // loadConfig fails the load when config.pb goes missing or is bad, so the serving snapshot
@@ -228,12 +246,11 @@ func (s *Source) loadConfig(inv *domain.Inventory) (domain.Config, error) {
 			}
 		}
 		inv.Setup = s.setup
-		msg := "config.pb not found: no rules, every visitor gets the default bundle"
-		if _, err := s.root.Stat("config.json"); err == nil {
-			msg += "; convert config.json with: gateway import config.json"
-		}
-		inv.Issues = append(inv.Issues, domain.Issue{Code: "no_config", Text: msg})
-		return domain.ParseConfig(&configv1.Config{}) // the defaults, such as the date layout
+		inv.Issues = append(inv.Issues, domain.Issue{
+			Code: "no_config",
+			Text: "config.pb not found: no rules, every visitor gets the default bundle",
+		})
+		return domain.ParseConfig(&configv1.Config{})
 	}
 	var c domain.Config
 	if err == nil {
@@ -250,7 +267,12 @@ func (s *Source) loadConfig(inv *domain.Inventory) (domain.Config, error) {
 }
 
 func ReadSetupToken(dir string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(dir, setupFile))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile(setupFile)
 	return strings.TrimSpace(string(b)), err
 }
 
@@ -259,7 +281,7 @@ func (s *Source) ReadConfig() (*configv1.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return domain.DecodeConfig(data, false)
+	return domain.DecodeConfig(data)
 }
 
 // WriteConfig returns the history revision id, "" when the save added none.
@@ -296,6 +318,11 @@ func (s *Source) WriteConfig(pb *configv1.Config, by, note string) (string, erro
 // PutBundle stores a zip once it proves loadable. The local copy takes the bucket's mtime, so
 // the mirror does not fetch it again.
 func (s *Source) PutBundle(ctx context.Context, name string, r io.Reader) (files int, replaced bool, err error) {
+	m := s.mirror.Load()
+	if m != nil {
+		m.Lock()
+		defer m.Unlock()
+	}
 	if err := s.root.MkdirAll(versionsDir, 0o755); err != nil {
 		return 0, false, err
 	}
@@ -312,7 +339,6 @@ func (s *Source) PutBundle(ctx context.Context, name string, r io.Reader) (files
 			return time.Time{}, err
 		}
 		files = z.bundle.Len()
-		m := s.mirror.Load()
 		if m == nil {
 			return time.Time{}, nil
 		}
@@ -327,6 +353,8 @@ func (s *Source) PutBundle(ctx context.Context, name string, r io.Reader) (files
 
 func (s *Source) DeleteBundle(ctx context.Context, name string) error {
 	if m := s.mirror.Load(); m != nil {
+		m.Lock()
+		defer m.Unlock()
 		if err := m.Store().Delete(ctx, name+".zip"); err != nil {
 			return fmt.Errorf("delete from the bucket: %w", err)
 		}
@@ -346,12 +374,12 @@ func (s *Source) CheckSource(ctx context.Context, src domain.Source) (zips, igno
 		}
 		return zips, nil, nil, nil
 	}
-	store, err := s3.New(src)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	store, err := s3.New(ctx, src)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	objs, err := store.List(ctx)
 	if err != nil {
 		return nil, nil, nil, err

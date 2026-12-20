@@ -9,8 +9,8 @@ import "google/protobuf/timestamp.proto";
 option go_package = "github.com/zenkiet/bundle-pilot/internal/gen/gatewayv1;gatewayv1";
 
 // GatewayService is the admin API under /__gateway/. Calls take "Authorization: Bearer <token>",
-// a Login token or an API token (bp_...) whose scope covers the call. Until a password is set the
-// API is open; during first-run setup, writes also need the X-Setup-Token header from the log.
+// a Login token or an API token (bp_...) whose scope covers the call. During first-run setup,
+// reads stay open and writes need the X-Setup-Token header from the log.
 service GatewayService {
   // No token needed.
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
@@ -22,8 +22,8 @@ service GatewayService {
   rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
   // Scope read.
   rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
-  // Status and new events, within a second of a change and at least every 10 s, until the token
-  // expires or stops being valid. Scope read.
+  // Status and new events, pushed on changes and at least every 10 s, until the token expires or
+  // stops being valid. Scope read.
   rpc Watch(WatchRequest) returns (stream WatchResponse);
   // The last 500 changes, oldest first. Scope read.
   rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
@@ -63,7 +63,7 @@ message GetInfoResponse {
   // Empty during setup.
   string project_name = 4;
   string environment = 5;
-  // Optional API parts it has: check_source, notes, issue_events, token_expiry, release, setup_qr.
+  // Optional API parts it has: check_source, notes, issue_events, token_expiry, release.
   repeated string features = 6;
 }
 
@@ -88,7 +88,7 @@ message RefreshSessionResponse {
 message WhoAmIRequest {}
 
 message WhoAmIResponse {
-  // The username, "token:<name>", "setup" or "anonymous" (no password yet).
+  // The username, "token:<name>" or "setup".
   string by = 1;
   // read, upload or admin; read during setup until X-Setup-Token is right.
   string scope = 2;

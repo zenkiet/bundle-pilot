@@ -1,4 +1,6 @@
-.PHONY: dev build gen lint fmt deps
+.PHONY: dev build test gen lint fmt vuln
+
+TOOL := go tool -modfile=tools.mod
 
 dev:
 	go run ./cmd/gateway
@@ -6,17 +8,18 @@ dev:
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gateway ./cmd/gateway
 
+test:
+	go test -race ./...
+
 gen:
-	PATH="$(PATH):$(shell go env GOPATH)/bin" buf generate
+	$(TOOL) buf generate
 
 lint:
-	golangci-lint run ./...
+	$(TOOL) golangci-lint run ./...
+	$(TOOL) buf lint
 
 fmt:
-	golangci-lint fmt ./...
+	$(TOOL) golangci-lint fmt ./...
 
-deps:
-	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
-	go install github.com/bufbuild/buf/cmd/buf@latest
-	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-	go install connectrpc.com/connect/cmd/protoc-gen-connect-go@latest
+vuln:
+	$(TOOL) govulncheck ./...

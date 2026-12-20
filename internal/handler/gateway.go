@@ -13,7 +13,7 @@ import (
 	"slices"
 	"time"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/zenkiet/bundle-pilot/internal/domain"
@@ -97,35 +97,56 @@ func cookieFacts(r *http.Request) domain.Facts {
 	return f
 }
 
-var (
-	started = time.Now()
-	build   string // set at release: -ldflags "-X github.com/zenkiet/bundle-pilot/internal/handler.build=1.2.3"
-)
+var build string
 
-// Builds made by hand get the version Go stamps from git.
 func init() {
-	if bi, ok := debug.ReadBuildInfo(); ok && build == "" {
-		build = bi.Main.Version
+	bi, ok := debug.ReadBuildInfo()
+	if !ok || build != "" {
+		return
 	}
+	if bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		build = bi.Main.Version
+		return
+	}
+	var rev string
+	var dirty bool
+	for _, s := range bi.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value[:min(len(s.Value), 7)]
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev != "" {
+		if dirty {
+			rev += "-dirty"
+		}
+		build = rev
+		return
+	}
+	build = bi.Main.Version
 }
 
-// features lets an app hide what an older gateway lacks.
-var features = []string{"check_source", "notes", "issue_events", "token_expiry", "release", "setup_qr"}
+func Version() string { return build }
 
-func (rt *Router) GetInfo(context.Context, *connect.Request[gatewayv1.GetInfoRequest]) (*connect.Response[gatewayv1.GetInfoResponse], error) {
+// features lets an app hide what an older gateway lacks.
+var features = []string{"check_source", "notes", "issue_events", "token_expiry", "release"}
+
+func (rt *Router) GetInfo(context.Context, *gatewayv1.GetInfoRequest) (*gatewayv1.GetInfoResponse, error) {
 	snap := rt.cat.Current()
-	return connect.NewResponse(&gatewayv1.GetInfoResponse{
+	return &gatewayv1.GetInfoResponse{
 		Version:       build,
 		SetupRequired: snap.Setup != "",
 		PasswordSet:   snap.Config.Auth.Hash != "",
 		ProjectName:   snap.Config.Project,
 		Environment:   snap.Config.Environment,
 		Features:      features,
-	}), nil
+	}, nil
 }
 
-func (rt *Router) GetStatus(context.Context, *connect.Request[gatewayv1.GetStatusRequest]) (*connect.Response[gatewayv1.GetStatusResponse], error) {
-	return connect.NewResponse(rt.status()), nil
+func (rt *Router) GetStatus(context.Context, *gatewayv1.GetStatusRequest) (*gatewayv1.GetStatusResponse, error) {
+	return rt.status(), nil
 }
 
 func (rt *Router) status() *gatewayv1.GetStatusResponse {
@@ -137,7 +158,7 @@ func (rt *Router) status() *gatewayv1.GetStatusResponse {
 	rt.mu.Unlock()
 	out := &gatewayv1.GetStatusResponse{
 		Version:           build,
-		StartedAt:         timestamppb.New(started),
+		StartedAt:         timestamppb.New(rt.started),
 		ProjectName:       snap.Config.Project,
 		Environment:       snap.Config.Environment,
 		SetupRequired:     snap.Setup != "",
@@ -208,20 +229,26 @@ func issues(in []domain.Issue) []*gatewayv1.Issue {
 	return out
 }
 
-func (rt *Router) Reload(ctx context.Context, _ *connect.Request[gatewayv1.ReloadRequest]) (*connect.Response[gatewayv1.ReloadResponse], error) {
+func (rt *Router) Reload(ctx context.Context, _ *gatewayv1.ReloadRequest) (*gatewayv1.ReloadResponse, error) {
 	start := time.Now()
 	if err := rt.cat.Reload(); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
 	rt.cat.Record(domain.Event{Kind: "reload", By: from(ctx).who})
-	return connect.NewResponse(&gatewayv1.ReloadResponse{ReloadMs: time.Since(start).Milliseconds()}), nil
+	return &gatewayv1.ReloadResponse{ReloadMs: time.Since(start).Milliseconds()}, nil
 }
 
-// resident leaves out the zips, which live in the page cache.
 func resident() uint64 {
 	s := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
 	metrics.Read(s)
-	return s[0].Value.Uint64() - s[1].Value.Uint64()
+	if s[0].Value.Kind() != metrics.KindUint64 || s[1].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	total, released := s[0].Value.Uint64(), s[1].Value.Uint64()
+	if total < released {
+		return 0
+	}
+	return total - released
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

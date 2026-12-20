@@ -2,23 +2,43 @@ version: "2"
 
 run:
   timeout: 5m
-  tests: false
+  tests: true
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/zenkiet/bundle-pilot
+  exclusions:
+    paths:
+      - internal/gen
 
 linters:
   enable:
-    # Error handling
     - errcheck
     - staticcheck
     - ineffassign
     - unused
-
-    # Complexity
     - gocyclo
     - bodyclose
-
-    # Layers: pkg ← domain ← usecase ← handler; infrastructure implements usecase's ports
     - depguard
+    - modernize
+    - errorlint
+    - nilerr
+    - gocritic
+    - gosec
+  exclusions:
+    paths:
+      - internal/gen
   settings:
+    gosec:
+      excludes:
+        - G115
+        - G124
+        - G710
     depguard:
       rules:
         domain:

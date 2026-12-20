@@ -3,8 +3,6 @@ package handler
 import (
 	"context"
 	"crypto/subtle"
-	"errors"
-	"fmt"
 	"maps"
 	"net/http"
 	"net/netip"
@@ -13,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -22,10 +20,15 @@ import (
 	"github.com/zenkiet/bundle-pilot/internal/gen/gatewayv1/gatewayv1connect"
 )
 
+type headers interface {
+	Get(string) string
+	Values(string) []string
+}
+
 type caller struct {
 	who, scope string
 	ip         netip.Addr
-	exp        time.Time // zero: never expires
+	exp        time.Time
 }
 
 type callerKey struct{}
@@ -39,11 +42,10 @@ func from(ctx context.Context) caller {
 	return c
 }
 
-// needs is each call's scope, "" for none; a call missing here takes admin.
 var needs = map[string]string{
 	gatewayv1connect.GatewayServiceGetInfoProcedure:        "",
 	gatewayv1connect.GatewayServiceLoginProcedure:          "",
-	gatewayv1connect.GatewayServiceRefreshSessionProcedure: "", // it checks its token itself
+	gatewayv1connect.GatewayServiceRefreshSessionProcedure: "",
 	gatewayv1connect.GatewayServiceWhoAmIProcedure:         "read",
 	gatewayv1connect.GatewayServiceGetStatusProcedure:      "read",
 	gatewayv1connect.GatewayServiceWatchProcedure:          "read",
@@ -55,22 +57,19 @@ var needs = map[string]string{
 	gatewayv1connect.GatewayServiceGetRevisionProcedure:    "read",
 }
 
-// authorize keeps the API open until a password is set; during first-run setup, writes also need
-// the setup token. Credentials are headers the client sets, never cookies, so another site's page
-// cannot borrow them.
-func (rt *Router) authorize(h http.Header, ip netip.Addr, need string) (caller, *connect.Error) {
+func (rt *Router) authorize(h headers, ip netip.Addr, need string) (caller, *connect.Error) {
 	snap := rt.cat.Current()
 	a := snap.Config.Auth
 	if a.Hash == "" {
 		if snap.Setup == "" {
-			return caller{who: "anonymous", scope: "admin", ip: ip}, nil
+			return caller{}, connect.NewError(connect.CodeUnauthenticated, "admin account required: remove config.pb and restart to run setup")
 		}
 		tokenOK := subtle.ConstantTimeCompare([]byte(h.Get("X-Setup-Token")), []byte(snap.Setup)) == 1
 		if need != "read" && !tokenOK {
 			return caller{}, connect.NewError(connect.CodePermissionDenied,
-				errors.New("setup token required: the gateway printed it to its log"))
+				"setup token required: the gateway printed it to its log")
 		}
-		scope := "read" // so WhoAmI tells a setup wizard whether its token is right
+		scope := "read"
 		if tokenOK {
 			scope = "admin"
 		}
@@ -79,12 +78,12 @@ func (rt *Router) authorize(h http.Header, ip netip.Addr, need string) (caller, 
 
 	secret, ok := strings.CutPrefix(h.Get("Authorization"), "Bearer ")
 	if !ok {
-		return caller{}, connect.NewError(connect.CodeUnauthenticated, errors.New("sign in required"))
+		return caller{}, connect.NewError(connect.CodeUnauthenticated, "sign in required")
 	}
-	if strings.HasPrefix(secret, "v4.local.") {
+	if strings.HasPrefix(secret, domain.SessionPrefix) {
 		exp, ok := a.SessionExpiry(secret)
 		if !ok {
-			return caller{}, connect.NewError(connect.CodeUnauthenticated, errors.New("login expired or ended: sign in again"))
+			return caller{}, connect.NewError(connect.CodeUnauthenticated, "login expired or ended: sign in again")
 		}
 		return caller{who: a.Username, scope: "admin", ip: ip, exp: exp}, nil
 	}
@@ -93,57 +92,35 @@ func (rt *Router) authorize(h http.Header, ip netip.Addr, need string) (caller, 
 	switch {
 	case !found:
 		rt.log.Warn("unknown token", "remote", ip)
-		return caller{}, connect.NewError(connect.CodeUnauthenticated, errors.New("unknown token"))
+		return caller{}, connect.NewError(connect.CodeUnauthenticated, "unknown token")
 	case t.Expired(now):
-		return caller{}, connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("token %s expired", t.Name))
+		return caller{}, connect.Errorf(connect.CodeUnauthenticated, "token %s expired", t.Name)
 	case !domain.Allows(t.Scope, need):
-		return caller{}, connect.NewError(connect.CodePermissionDenied,
-			fmt.Errorf("token %s has scope %s, this needs %s", t.Name, t.Scope, need))
+		return caller{}, connect.Errorf(connect.CodePermissionDenied,
+			"token %s has scope %s, this needs %s", t.Name, t.Scope, need)
 	}
 	rt.cat.TokenUsed(t.Name, now)
 	return caller{who: "token:" + t.Name, scope: t.Scope, ip: ip, exp: t.Expires}, nil
 }
 
-type authInterceptor struct{ rt *Router }
-
-func (i authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
-	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-		ctx, err := i.rt.authorizeCall(ctx, req.Spec(), req.Peer(), req.Header())
-		if err != nil {
-			return nil, err
+func (rt *Router) authInterceptor(next connect.ServerFunc) connect.ServerFunc {
+	return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+		info, _ := connect.CallInfoForServerContext(ctx)
+		h := info.RequestHeader()
+		ip := clientIP(info.PeerAddr, h)
+		need, listed := needs[spec.Procedure]
+		if !listed {
+			need = "admin"
 		}
-		return next(ctx, req)
-	}
-}
-
-func (i authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
-	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
-		ctx, err := i.rt.authorizeCall(ctx, conn.Spec(), conn.Peer(), conn.RequestHeader())
+		if need == "" {
+			return next(withCaller(ctx, caller{ip: ip}), spec, stream)
+		}
+		c, err := rt.authorize(h, ip, need)
 		if err != nil {
 			return err
 		}
-		return next(ctx, conn)
+		return next(withCaller(ctx, c), spec, stream)
 	}
-}
-
-func (authInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
-	return next
-}
-
-func (rt *Router) authorizeCall(ctx context.Context, spec connect.Spec, peer connect.Peer, h http.Header) (context.Context, error) {
-	ip := clientIP(peer.Addr, h)
-	need, listed := needs[spec.Procedure]
-	if !listed {
-		need = "admin"
-	}
-	if need == "" {
-		return withCaller(ctx, caller{ip: ip}), nil
-	}
-	c, err := rt.authorize(h, ip, need)
-	if err != nil {
-		return ctx, err
-	}
-	return withCaller(ctx, c), nil
 }
 
 func (rt *Router) auth(need string, next http.HandlerFunc) http.HandlerFunc {
@@ -161,55 +138,54 @@ func (rt *Router) auth(need string, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// verifying caps concurrent PBKDF2 checks so a flood of logins cannot starve serving.
-var verifying = make(chan struct{}, 2)
-
-func (rt *Router) Login(ctx context.Context, req *connect.Request[gatewayv1.LoginRequest]) (*connect.Response[gatewayv1.LoginResponse], error) {
+func (rt *Router) Login(ctx context.Context, req *gatewayv1.LoginRequest) (*gatewayv1.LoginResponse, error) {
 	a := rt.cat.Current().Config.Auth
 	if a.Hash == "" {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("no admin password yet: finish setup first"))
+		return nil, connect.NewError(connect.CodeFailedPrecondition, "no admin password yet: finish setup first")
 	}
 	ip := from(ctx).ip
 	key := clientKey(ip)
 	if d := rt.logins.wait(key, time.Now()); d > 0 {
-		err := connect.NewError(connect.CodeResourceExhausted, errors.New("too many wrong passwords from this address: retry later"))
-		err.Meta().Set("Retry-After", strconv.Itoa(int(d.Seconds())+1))
-		return nil, err
+		if info, ok := connect.CallInfoForServerContext(ctx); ok {
+			info.ResponseHeader().Set("Retry-After", strconv.Itoa(int(d.Seconds())+1))
+		}
+		return nil, connect.NewError(connect.CodeResourceExhausted, "too many wrong passwords from this address: retry later")
 	}
 	select {
-	case verifying <- struct{}{}:
+	case rt.verifying <- struct{}{}:
 	default:
-		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("too many logins at once, retry shortly"))
+		return nil, connect.NewError(connect.CodeResourceExhausted, "too many logins at once, retry shortly")
 	}
-	good := domain.VerifyPassword(a.Hash, req.Msg.Password) // checked even for a wrong username, so timing does not reveal it
-	<-verifying
-	if !good || subtle.ConstantTimeCompare([]byte(req.Msg.Username), []byte(a.Username)) != 1 {
+	good := domain.VerifyPassword(a.Hash, req.Password)
+	<-rt.verifying
+	if !good || subtle.ConstantTimeCompare([]byte(req.Username), []byte(a.Username)) != 1 {
 		rt.logins.fail(key, time.Now())
 		rt.log.Warn("login failed", "remote", ip)
-		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("wrong username or password"))
+		return nil, connect.NewError(connect.CodeUnauthenticated, "wrong username or password")
 	}
 	rt.logins.forget(key)
 	token, exp := a.Session(time.Now())
 	rt.log.Info("login", "user", a.Username, "remote", ip)
-	return connect.NewResponse(&gatewayv1.LoginResponse{Token: token, ExpiresAt: timestamppb.New(exp)}), nil
+	return &gatewayv1.LoginResponse{Token: token, ExpiresAt: timestamppb.New(exp)}, nil
 }
 
-func (rt *Router) RefreshSession(_ context.Context, req *connect.Request[gatewayv1.RefreshSessionRequest]) (*connect.Response[gatewayv1.RefreshSessionResponse], error) {
-	secret, _ := strings.CutPrefix(req.Header().Get("Authorization"), "Bearer ")
+func (rt *Router) RefreshSession(ctx context.Context, _ *gatewayv1.RefreshSessionRequest) (*gatewayv1.RefreshSessionResponse, error) {
+	info, _ := connect.CallInfoForServerContext(ctx)
+	secret, _ := strings.CutPrefix(info.RequestHeader().Get("Authorization"), "Bearer ")
 	token, exp, err := rt.cat.Current().Config.Auth.Refresh(secret, time.Now())
 	if err != nil {
-		return nil, connect.NewError(connect.CodeUnauthenticated, err)
+		return nil, connect.NewError(connect.CodeUnauthenticated, err.Error())
 	}
-	return connect.NewResponse(&gatewayv1.RefreshSessionResponse{Token: token, ExpiresAt: timestamppb.New(exp)}), nil
+	return &gatewayv1.RefreshSessionResponse{Token: token, ExpiresAt: timestamppb.New(exp)}, nil
 }
 
-func (rt *Router) WhoAmI(ctx context.Context, _ *connect.Request[gatewayv1.WhoAmIRequest]) (*connect.Response[gatewayv1.WhoAmIResponse], error) {
+func (rt *Router) WhoAmI(ctx context.Context, _ *gatewayv1.WhoAmIRequest) (*gatewayv1.WhoAmIResponse, error) {
 	c := from(ctx)
 	out := &gatewayv1.WhoAmIResponse{By: c.who, Scope: c.scope}
 	if !c.exp.IsZero() {
 		out.ExpiresAt = timestamppb.New(c.exp)
 	}
-	return connect.NewResponse(out), nil
+	return out, nil
 }
 
 const (
@@ -217,8 +193,6 @@ const (
 	loginEvery = time.Minute
 )
 
-// logins holds a limiter per address with recent wrong passwords. One is added only after a
-// PBKDF2 check, which verifying caps, so the map stays small however many addresses try.
 type logins struct {
 	mu sync.Mutex
 	m  map[netip.Prefix]*rate.Limiter
@@ -232,11 +206,10 @@ func (l *logins) wait(key netip.Prefix, now time.Time) time.Duration {
 		return 0
 	}
 	r := lim.ReserveN(now, 1)
-	defer r.CancelAt(now) // only looking: the try is spent in fail
+	defer r.CancelAt(now)
 	return r.DelayFrom(now)
 }
 
-// fail spends one of key's tries. Full limiters are dropped first: a new one allows as much.
 func (l *logins) fail(key netip.Prefix, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -255,15 +228,12 @@ func (l *logins) forget(key netip.Prefix) {
 	delete(l.m, key)
 }
 
-// clientKey is an IPv4 address or an IPv6 /64, what one client usually gets.
 func clientKey(ip netip.Addr) netip.Prefix {
 	p, _ := ip.Prefix(min(ip.BitLen(), 64))
 	return p
 }
 
-// clientIP trusts X-Forwarded-For only from a private or loopback peer, such as Traefik in
-// Docker, and takes its last entry, the one that proxy added.
-func clientIP(peer string, h http.Header) netip.Addr {
+func clientIP(peer string, h headers) netip.Addr {
 	addr, _ := netip.ParseAddrPort(peer)
 	ip := addr.Addr().Unmap()
 	fwd := h.Values("X-Forwarded-For")

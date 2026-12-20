@@ -195,8 +195,9 @@ func scan(f *os.File, zr *zip.Reader, size int64) (map[string]*scanned, error) {
 	files := make(map[string]*scanned, len(zr.File))
 	var total uint64
 	for _, zf := range zr.File {
-		rel := path.Clean("/" + zf.Name)
-		if strings.HasSuffix(zf.Name, "/") || strings.Contains("/"+strings.TrimPrefix(rel, "/.well-known/"), "/.") {
+		name := strings.ReplaceAll(zf.Name, "\\", "/")
+		rel := path.Clean("/" + name)
+		if strings.HasSuffix(name, "/") || strings.Contains("/"+strings.TrimPrefix(rel, "/.well-known/"), "/.") {
 			continue
 		}
 		off, err := zf.DataOffset()
@@ -346,13 +347,17 @@ func indexMeta(index []byte) (base string, links []string, meta map[string]strin
 		if !hasAttr {
 			continue
 		}
+		tag := string(name)
+		if tag != "base" && tag != "meta" && tag != "link" && tag != "script" {
+			continue
+		}
 		attr := map[string]string{}
 		for more := true; more; {
 			var k, v []byte
 			k, v, more = z.TagAttr()
 			attr[string(k)] = string(v)
 		}
-		switch string(name) {
+		switch tag {
 		case "base":
 			if h := attr["href"]; h != "" {
 				base = h

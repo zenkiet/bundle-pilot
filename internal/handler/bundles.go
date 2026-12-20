@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -12,12 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
 
 	"github.com/zenkiet/bundle-pilot/internal/domain"
 	"github.com/zenkiet/bundle-pilot/internal/gen/configv1"
 	"github.com/zenkiet/bundle-pilot/internal/gen/gatewayv1"
 	"github.com/zenkiet/bundle-pilot/internal/pkg/version"
+	"github.com/zenkiet/bundle-pilot/internal/usecase"
 )
 
 const maxZip = 256 << 20
@@ -109,12 +109,11 @@ func (rt *Router) deleteBundle(w http.ResponseWriter, r *http.Request) {
 		problem(w, r, http.StatusBadRequest, "name must be <version>.zip")
 		return
 	}
-	if rt.cat.Current().Default.Version == v {
-		problem(w, r, http.StatusConflict, v+" is the default bundle; set another default first")
-		return
-	}
 	err := rt.cat.DeleteBundle(r.Context(), v)
 	switch {
+	case errors.Is(err, usecase.ErrDefaultBundle):
+		problem(w, r, http.StatusConflict, v+" is the default bundle; set another default first")
+		return
 	case errors.Is(err, fs.ErrNotExist):
 		problem(w, r, http.StatusNotFound, v+" is not on disk")
 		return
@@ -128,15 +127,20 @@ func (rt *Router) deleteBundle(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-var errServing = errors.New("serves as the default")
+var (
+	errServing   = errors.New("serves as the default")
+	errUnchanged = errors.New("unchanged")
+)
 
-// SetBlocked keeps the blocked list out of the editable config, so no save or revert undoes it.
-func (rt *Router) SetBlocked(ctx context.Context, req *connect.Request[gatewayv1.SetBlockedRequest]) (*connect.Response[gatewayv1.SetBlockedResponse], error) {
-	v, on, c := req.Msg.Version, req.Msg.Blocked, from(ctx)
+func (rt *Router) SetBlocked(ctx context.Context, req *gatewayv1.SetBlockedRequest) (*gatewayv1.SetBlockedResponse, error) {
+	v, on, c := req.Version, req.Blocked, from(ctx)
 	if on && !rt.cat.Current().Loaded(v) {
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("%s is not loaded", v))
+		return nil, connect.Errorf(connect.CodeNotFound, "%s is not loaded", v)
 	}
 	_, err := rt.cat.UpdateConfig(c.who, "", func(cur *configv1.Config) (*configv1.Config, error) {
+		if slices.Contains(cur.Blocked, v) == on {
+			return nil, errUnchanged
+		}
 		cur.Blocked = slices.DeleteFunc(cur.Blocked, func(b string) bool { return b == v })
 		if on {
 			if v == rt.cat.Current().Default.Version {
@@ -147,10 +151,12 @@ func (rt *Router) SetBlocked(ctx context.Context, req *connect.Request[gatewayv1
 		return cur, nil
 	})
 	switch {
+	case errors.Is(err, errUnchanged):
+		return &gatewayv1.SetBlockedResponse{}, nil
 	case errors.Is(err, errServing):
-		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%s serves as the default: set another default first", v))
+		return nil, connect.Errorf(connect.CodeFailedPrecondition, "%s serves as the default: set another default first", v)
 	case err != nil:
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		return nil, connect.NewError(connect.CodeInvalidArgument, err.Error())
 	}
 	rt.log.Info("bundle blocked", "version", v, "blocked", on, "by", c.who, "remote", c.ip)
 	kind := "unblock"
@@ -158,5 +164,5 @@ func (rt *Router) SetBlocked(ctx context.Context, req *connect.Request[gatewayv1
 		kind = "block"
 	}
 	rt.cat.Record(domain.Event{Kind: kind, By: c.who, Bundle: v})
-	return connect.NewResponse(&gatewayv1.SetBlockedResponse{}), nil
+	return &gatewayv1.SetBlockedResponse{}, nil
 }

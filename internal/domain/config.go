@@ -104,12 +104,8 @@ type bound struct {
 // Facts are a visitor's facts, keyed by lower-case name.
 type Facts map[string]string
 
-// DecodeConfig reads config.pb, or its JSON form, which rejects unknown fields.
-func DecodeConfig(data []byte, asJSON bool) (*configv1.Config, error) {
+func DecodeConfig(data []byte) (*configv1.Config, error) {
 	pb := &configv1.Config{}
-	if asJSON {
-		return pb, protojson.Unmarshal(data, pb)
-	}
 	return pb, proto.Unmarshal(data, pb)
 }
 

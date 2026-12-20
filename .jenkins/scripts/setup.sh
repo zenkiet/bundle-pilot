@@ -3,7 +3,7 @@
 source "$(dirname "$0")/lib.sh"
 
 log "Tools"
-for tool in git go node pnpm goreleaser golangci-lint docker; do
+for tool in git go node pnpm goreleaser docker; do
 	command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
 

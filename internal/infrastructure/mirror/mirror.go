@@ -37,11 +37,12 @@ type Mirror struct {
 	store   Store
 	dir     string
 	log     *slog.Logger
-	changed func(kind, zip string) // told "fetch" or "remove" for each zip a sync changes
+	changed func(kind, zip string)
+	syncMu  sync.Mutex
 	mu      sync.Mutex
-	err     string    // of the last sync
-	at      time.Time // of the last sync
-	n       int       // zips the store listed
+	err     string
+	at      time.Time
+	n       int
 }
 
 func New(store Store, dir, name string, log *slog.Logger, changed func(kind, zip string)) *Mirror {
@@ -69,9 +70,14 @@ func (m *Mirror) Status() (at time.Time, objects int, lastErr string) {
 
 func (m *Mirror) Store() Store { return m.store }
 
-// Sync changes nothing on a failed or empty listing.
+func (m *Mirror) Lock() { m.syncMu.Lock() }
+
+func (m *Mirror) Unlock() { m.syncMu.Unlock() }
+
 func (m *Mirror) Sync(ctx context.Context) error {
+	m.syncMu.Lock()
 	n, err := m.sync(ctx)
+	m.syncMu.Unlock()
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -90,7 +96,7 @@ func (m *Mirror) Sync(ctx context.Context) error {
 }
 
 func (m *Mirror) sync(ctx context.Context) (int, error) {
-	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+	if err := os.MkdirAll(m.dir, 0o750); err != nil {
 		return 0, err
 	}
 	root, err := os.OpenRoot(m.dir)

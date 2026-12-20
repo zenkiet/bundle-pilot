@@ -52,7 +52,7 @@ gateway checks every 5 seconds and reloads only the zips whose size or mtime
 moved; a bundle that fails to load (a read error, a half-copied zip) is retried
 with a backoff up to a minute, and its previous load keeps serving meanwhile
 while its open file is unchanged, as after a replace by rename. `config.pb` is
-written atomically by the admin API and by `gateway import`. With no bundle yet
+written atomically by the admin API. With no bundle yet
 the gateway still starts: app routes and `POST /__gateway/data` answer 503
 until one is uploaded, while `/healthz` and the admin API work. A zip that
 vanishes from a running gateway, deleted on disk or in the bucket, stops
@@ -75,14 +75,9 @@ zip -qr -9 -X -D ../4.80.0.zip . -x '*.br' && zip -qr -0 -X -D ../4.80.0.zip . -
 
 The config is stored as `dist/config.pb`, a protobuf message whose contract is
 `proto/bundlepilot/config/v1/config.proto`. Edit it through the admin API
-(`UpdateConfig`, or a portal such as bundle-pilot-client), or write it as JSON
-and import it:
+(`UpdateConfig`, or a portal such as bundle-pilot-client).
 
-```sh
-gateway import config.json [DIST]   # validates, then writes DIST/config.pb
-```
-
-The JSON form, as `gateway import` reads it:
+In JSON form (as sent to ConnectRPC `UpdateConfig`):
 
 ```json
 {
@@ -145,9 +140,7 @@ need a separator next to them. Examples: `dd/MM/YYYY`, `YYYY-MM-DD`,
 `YYYYMMDD`, `M.d.YYYY` (accepts `7.29.2026` and `07.29.2026`). A value shaped
 like a date that does not exist, such as `02.30.2026`, never matches.
 
-`gateway import` rejects unknown keys (`"bundel"`), duplicate keys and
-trailing commas with a line and column; it and `UpdateConfig` reject invalid
-rules by name. The admin API, like any Connect service, ignores fields it does
+`UpdateConfig` rejects invalid rules by name. The admin API, like any Connect service, ignores fields it does
 not know, so a newer client keeps working with an older gateway. A
 `config.pb` that fails validation, cannot be read or goes missing stops
 reloads: what serves keeps serving, and `lastError` in `GetStatus`
@@ -166,7 +159,7 @@ access: anyone can send `storeID` 2020210, just as anyone can use
 
 `blocked` and `tokens` are kept in `config.pb` but managed through their own
 calls, `SetBlocked` and the token calls: `GetConfig` leaves them out, and
-`UpdateConfig`, `gateway import` or a restore never changes them.
+`UpdateConfig` or a restore never changes them.
 
 ### Blocking a bundle
 
@@ -202,14 +195,13 @@ which keeps the live admin account, secrets, tokens and blocked bundles.
 
 `password` is write-only: the gateway hashes it (PBKDF2-SHA256, 600 000
 rounds, random salt) and stores only `password_hash` in `config.pb`. Reads
-return the hash masked as `***`. An `UpdateConfig` or `gateway import` that
+return the hash masked as `***`. An `UpdateConfig` that
 sends `***` back, or leaves `auth` out, keeps the stored account; send a new
-`password` to rotate it, or `"auth": {}` to remove it. A config without an
-account leaves the admin API open, and `GetStatus` lists that as an issue.
+`password` to rotate it. Removing the admin account is refused.
 
 `Login` trades the username and password for a token to send as
-`Authorization: Bearer <token>`, valid for 12 hours. It is a PASETO v4.local
-token whose key derives from the password hash and the username, so changing
+`Authorization: Bearer <token>`, valid for 12 hours. It is an AES-256-GCM
+token (`bps1.`) whose key derives from the password hash and the username, so changing
 either ends every login, while a restart keeps them. `RefreshSession`, sent
 with a login token, returns a new one for another 12 hours, up to 30 days after
 the login, so an app keeps its session without storing the password. It takes
@@ -240,8 +232,7 @@ was last used, to the hour, kept in `dist/tokens-used.json` so that using a
 token never rewrites `config.pb`.
 
 Every save, upload, delete, block and token change is logged with who made it
-(`by`: the admin's username, `token:<name>`, `setup`, `cli`, or `anonymous`
-while no password is set) and the client address, and it lands in the activity
+(`by`: the admin's username, `token:<name>`, or `setup`) and the client address, and it lands in the activity
 feed with reloads and the bucket sync's fetches and removals (see `ListEvents`).
 
 A gateway that starts without `config.pb` is in setup: `GetInfo` and
@@ -250,9 +241,8 @@ changes something needs the `X-Setup-Token` header carrying the token the
 gateway prints to its log at startup. Until setup ends it also keeps that
 token in `dist/setup-token` (mode 0600), so a rotated log does not lose it:
 `gateway setup [--url https://pos.example.com]` prints it with the app's link,
-`bundlepilot://add?url=<url>&setup=<token>`, and on a terminal draws the link
-as a QR for the app to scan. In Docker the binary is `/app/gateway`:
-`docker exec -it <container> /app/gateway setup --url https://pos.example.com`.
+`bundlepilot://add?url=<url>&setup=<token>`. In Docker the binary is `/app/gateway`:
+`docker exec <container> /app/gateway setup --url https://pos.example.com`.
 `WhoAmI` answers scope `read` until that header carries the right token, then
 `admin`, so a setup wizard can check the token before anything else. Setup ends with the first `UpdateConfig`
 that sets `auth`; any other save, a block included, is refused until then, so
@@ -344,6 +334,7 @@ its own `config.pb` and history, so save the config to every one, or run one.
 | `LOG_LEVEL` | `info` | `debug` also logs every bundle switch decided by `/data` |
 | `BUNDLE_PUBKEY` | off | Ed25519 public key (hex or base64); every bundle must then be signed, see below |
 | `CORS_ORIGINS` | `capacitor://localhost,https://localhost` | Comma-separated browser origins that may call `/__gateway/` from another origin. The default lets the Bundle Pilot app in; a web build on its own host, such as `https://portal.example.com`, must be added, and the list replaces the default. `*` lets every origin in once an admin password is set |
+| `SHUTDOWN_DELAY` | `6s` | Lame-duck delay after `SIGTERM`/`SIGINT` while `/healthz` returns `503` before draining connections (`0s` disables it for local dev) |
 
 The gateway serves bundles only; route API paths to their backend at the
 ingress. On shutdown, requests get 10 seconds to finish before open
@@ -364,12 +355,12 @@ curl https://host/__gateway/bundlepilot.gateway.v1.GatewayService/GetStatus \
 
 | Call | Scope | Does |
 |---|---|---|
-| `GetInfo` | none | `{version, setupRequired, passwordSet, projectName, environment, features}`, so an app knows what answers before it signs in. The labels are empty during setup and readable by whoever reaches `/__gateway/`. `features` names the optional parts this gateway has: `check_source`, `notes`, `issue_events`, `token_expiry`, `release`, `setup_qr`. |
+| `GetInfo` | none | `{version, setupRequired, passwordSet, projectName, environment, features}`, so an app knows what answers before it signs in. The labels are empty during setup and readable by whoever reaches `/__gateway/`. `features` names the optional parts this gateway has: `check_source`, `notes`, `issue_events`, `token_expiry`, `release`. |
 | `Login` | none | `{username, password}` answers `{token, expiresAt}`, see Admin auth and first run. |
 | `RefreshSession` | login token | A new `{token, expiresAt}` for the login token sent, expired or not, see Admin auth and first run; `unauthenticated` for any other token. |
 | `WhoAmI` | read | `{by, scope, expiresAt}`: who the token belongs to, as `by` names them in logs, its scope, and when a login token, or an API token with `expiresAt`, ends. During setup, scope `read` until `X-Setup-Token` is right. |
 | `GetStatus` | read | Gateway `version` and `startedAt`, `projectName`, `environment`, `setupRequired` (no `config.pb` yet) and `passwordSet`, default and its source, base path, bundle `source` (`local` or `s3://bucket/prefix/`) with the last `sync` (`at`, `objects`, `error`) for a bucket, `signing` (whether `BUNDLE_PUBKEY` is set), `loadedAt`, reload count and last error, `errors` (a rejected config, refused bundles), memory the process holds from the OS (`residentBytes`; the zips sit in the page cache, which a cgroup limit counts too), bundles with file counts, `zipBytes`, `modTime`, `native`, `blocked` (on the blocked list), `served` (visitors can get it), the zip's `sha256` and `uploadedBy` (who uploaded it, or `s3`, while the feed remembers), decisions counted by `via` (and `refused`) and by bundle since start, `traffic` (decisions per minute over the last hour, oldest first, from `start`: `byBundle` and `byVia`, the latter keyed like the decision counts), load issues. Each bundle also has its `release` (`commit`, `branch`, `url`, `builtAt`, `builtBy`, `notes`, see Release tags), when its `index.html` has any. `errors` and `issues` are `{code, text, rule, bundle, reason, token}`: `code` is stable for apps (`rule_expired`, `bundle_refused`, `no_password`, ...), `text` is for people, and `reason` says why the zip of a `bundle_refused` or `bundle_kept_previous` issue failed to load: `no_index`, `signature`, `damaged`, `too_large`, `too_many_files`, `unsupported` or `bad_native` (its `<meta name="bundle-pilot:native">`); empty for other causes, such as a read error. `token` names the token of a `token_expiring` or `token_expired` issue. |
-| `Watch` | read | A stream of `{status, events}`: one message at once, then one within a second of an event or a reload, and about every 10 seconds otherwise. `after` resumes events from the last id the app holds. It ends when the server drains, when the token expires, and when a new config no longer lets the caller in. |
+| `Watch` | read | A stream of `{status, events}`: one message at once, then pushed immediately on an event or a reload, and at least every 10 seconds otherwise. `after` resumes events from the last id the app holds. It ends when the server drains, when the token expires, and when a new config no longer lets the caller in. |
 | `ListEvents` | read | The activity feed, oldest first: `{id, at, kind, by, bundle, token, revision, note, code, rule, reason}` with `kind` `upload`, `upload_refused` (a `PUT` answered 422 or 413, with its `reason`), `delete`, `block`, `unblock`, `config`, `token_create`, `token_delete`, `reload`, `fetch` or `remove` (the bucket sync, `by` `s3`), `issue` or `issue_cleared` (an entry of `errors` or `issues` came or went, with its `code`, `bundle`, `rule`, `token` and `reason`; the first load after a start records none). A `config` event's `revision` is the history id it saved, for `GetRevision`; it is empty when the save changed nothing history keeps, such as only the password. Its `note` is the one sent with the save. `after` lists those after an id, else the latest; `limit` is 100 by default, 500 at most, all the feed keeps. |
 | `GetConfig` | read | The stored config and its `etag`; the S3 secret and the password hash come back masked as `***`, and `blocked` and `tokens` are left out. |
 | `CheckConfig` | read | What `UpdateConfig` would answer, without saving: `error` when the config would be rejected, else its `issues`. |
@@ -417,9 +408,9 @@ Terminate HTTP/3 (QUIC) where TLS already ends, at the edge: on Cloudflare,
 Speed › Settings › Protocol Optimization › HTTP/3. On Traefik, Caddy or nginx,
 enable it on the TLS entry point and publish `443/udp` next to `443/tcp`: with
 UDP closed, `Alt-Svc: h3` still goes out and browsers quietly stay on HTTP/2.
-The gateway keeps speaking
-HTTP/1.1 to it; Cloudflare uses HTTP/2 to an origin only over TLS, so h2c would
-not help. With 0-RTT on, Cloudflare sends only GET, HEAD and OPTIONS early,
+The gateway speaks HTTP/1.1 and cleartext HTTP/2 (`h2c`) natively via Go's
+`http.Protocols`, so proxies such as Traefik, Envoy or Caddy can multiplex
+ConnectRPC streams while HTTP/1.1 clients keep working. With 0-RTT on, Cloudflare sends only GET, HEAD and OPTIONS early,
 marked `Early-Data: 1`, so a replay can at most count a decision twice.
 Android's native HTTP (CapacitorHttp, the Capgo updater) does not use QUIC;
 iOS's URLSession does. Never put Cache Everything or an edge TTL on
@@ -545,7 +536,7 @@ sed -i "s|</head>|<meta name=\"bundle-pilot:commit\" content=\"$GIT_COMMIT\"><me
 ## Structure
 
 ```
-cmd/gateway                    wiring: env -> bundlefs -> usecase -> handler -> http.Server; check, import, setup
+cmd/gateway                    wiring: env -> bundlefs -> usecase -> handler -> http.Server; check, setup, health, version, help
 proto/                         the config and admin API contracts (buf.yaml, buf.gen.yaml at the root)
 internal/gen                   Go generated from proto/ (configv1, gatewayv1 with its Connect handler), committed
 internal/env                   environment variables: PORT, DIST, LOG_LEVEL, BUNDLE_PUBKEY, CORS_ORIGINS
@@ -561,7 +552,9 @@ internal/pkg                   asset (serving from zips and memory: encodings, r
 ```
 make dev          # go run ./cmd/gateway
 make build && bin/gateway check dist
-make gen          # regenerate Go from proto/ after editing a contract
-make lint         # golangci-lint, including layer rules
+make test         # go test -race ./...
+make gen          # regenerate Go from proto/ via tools.mod
+make lint         # golangci-lint + buf lint via tools.mod
+make vuln         # govulncheck via tools.mod
 docker compose up --build
 ```

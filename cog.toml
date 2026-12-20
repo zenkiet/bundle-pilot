@@ -13,7 +13,7 @@ skip_untracked = false
 
 # Hooks validation & push
 pre_bump_hooks = [
-  "golangci-lint run",
+  "go tool -modfile=tools.mod golangci-lint run ./...",
   "go test -v ./..."
 ]
 

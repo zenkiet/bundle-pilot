@@ -7,8 +7,11 @@ pre-commit:
   jobs:
     - name: fmt
       glob: "*.go"
-      run: golangci-lint fmt {staged_files}
+      run: go tool -modfile=tools.mod golangci-lint fmt {staged_files}
       stage_fixed: true
     - name: lint
       glob: "*.go"
-      run: golangci-lint run ./...
+      run: go tool -modfile=tools.mod golangci-lint run ./...
+    - name: proto
+      glob: "proto/**/*.proto"
+      run: go tool -modfile=tools.mod buf lint

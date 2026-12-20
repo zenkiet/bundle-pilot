@@ -218,8 +218,10 @@ Requires Go 1.27; Node 26 and pnpm only for the libraries in `libs/`.
 
 ```sh
 make build          # bin/gateway
+make test           # go test -race ./...
 make gen            # regenerate Go from proto/
-make lint           # golangci-lint, including layer rules
+make lint           # golangci-lint + buf lint
+make vuln           # govulncheck
 docker compose up --build
 ```
 

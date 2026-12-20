@@ -3,11 +3,10 @@ package handler
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/zenkiet/bundle-pilot/internal/domain"
@@ -17,45 +16,43 @@ import (
 
 var errNoToken = errors.New("no such token")
 
-func (rt *Router) ListTokens(context.Context, *connect.Request[gatewayv1.ListTokensRequest]) (*connect.Response[gatewayv1.ListTokensResponse], error) {
+func (rt *Router) ListTokens(context.Context, *gatewayv1.ListTokensRequest) (*gatewayv1.ListTokensResponse, error) {
 	out := &gatewayv1.ListTokensResponse{}
 	used := rt.cat.TokensUsed()
 	for _, t := range rt.cat.Current().Config.Tokens {
 		tok := &gatewayv1.Token{Name: t.Name, Scope: t.Scope}
-		if !t.Created.IsZero() { // a token written into config.pb by hand may have no date
+		if !t.Created.IsZero() {
 			tok.Created = timestamppb.New(t.Created)
 		}
 		if !t.Expires.IsZero() {
 			tok.ExpiresAt = timestamppb.New(t.Expires)
 		}
 		at := used[t.Name]
-		if !at.IsZero() && !at.Before(t.Created.Truncate(time.Hour)) { // earlier: a deleted token of that name
+		if !at.IsZero() && !at.Before(t.Created.Truncate(time.Hour)) {
 			tok.LastUsed = timestamppb.New(at)
 		}
 		out.Tokens = append(out.Tokens, tok)
 	}
-	return connect.NewResponse(out), nil
+	return out, nil
 }
 
-// CreateToken needs a password first: a token saved during setup would end setup with the API
-// still open.
-func (rt *Router) CreateToken(ctx context.Context, req *connect.Request[gatewayv1.CreateTokenRequest]) (*connect.Response[gatewayv1.CreateTokenResponse], error) {
+func (rt *Router) CreateToken(ctx context.Context, req *gatewayv1.CreateTokenRequest) (*gatewayv1.CreateTokenResponse, error) {
 	if rt.cat.Current().Config.Auth.Hash == "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("set an admin password first: until then the admin API is open to anyone"))
+			"set an admin password first: until then the admin API is open to anyone")
 	}
 	c := from(ctx)
 	secret, hash := domain.NewToken()
 	token := &configv1.Token{
-		Name:    req.Msg.Name,
-		Scope:   req.Msg.Scope,
+		Name:    req.Name,
+		Scope:   req.Scope,
 		Sha256:  hash,
 		Created: time.Now().UTC().Format(time.RFC3339),
 	}
-	if req.Msg.ExpiresAt != nil {
-		exp := req.Msg.ExpiresAt.AsTime()
+	if req.ExpiresAt != nil {
+		exp := req.ExpiresAt.AsTime()
 		if !exp.After(time.Now()) {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expiresAt has passed"))
+			return nil, connect.NewError(connect.CodeInvalidArgument, "expiresAt has passed")
 		}
 		token.Expires = exp.UTC().Format(time.RFC3339)
 	}
@@ -64,15 +61,15 @@ func (rt *Router) CreateToken(ctx context.Context, req *connect.Request[gatewayv
 		return cur, nil
 	})
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		return nil, connect.NewError(connect.CodeInvalidArgument, err.Error())
 	}
 	rt.log.Info("token created", "name", token.Name, "scope", token.Scope, "by", c.who, "remote", c.ip)
 	rt.cat.Record(domain.Event{Kind: "token_create", By: c.who, Token: token.Name})
-	return connect.NewResponse(&gatewayv1.CreateTokenResponse{Token: secret}), nil
+	return &gatewayv1.CreateTokenResponse{Token: secret}, nil
 }
 
-func (rt *Router) DeleteToken(ctx context.Context, req *connect.Request[gatewayv1.DeleteTokenRequest]) (*connect.Response[gatewayv1.DeleteTokenResponse], error) {
-	name, c := req.Msg.Name, from(ctx)
+func (rt *Router) DeleteToken(ctx context.Context, req *gatewayv1.DeleteTokenRequest) (*gatewayv1.DeleteTokenResponse, error) {
+	name, c := req.Name, from(ctx)
 	_, err := rt.cat.UpdateConfig(c.who, "", func(cur *configv1.Config) (*configv1.Config, error) {
 		before := len(cur.Tokens)
 		cur.Tokens = slices.DeleteFunc(cur.Tokens, func(t *configv1.Token) bool { return t.Name == name })
@@ -83,11 +80,11 @@ func (rt *Router) DeleteToken(ctx context.Context, req *connect.Request[gatewayv
 	})
 	switch {
 	case errors.Is(err, errNoToken):
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("no token %q", name))
+		return nil, connect.Errorf(connect.CodeNotFound, "no token %q", name)
 	case err != nil:
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		return nil, connect.NewError(connect.CodeInvalidArgument, err.Error())
 	}
 	rt.log.Info("token revoked", "name", name, "by", c.who, "remote", c.ip)
 	rt.cat.Record(domain.Event{Kind: "token_delete", By: c.who, Token: name})
-	return connect.NewResponse(&gatewayv1.DeleteTokenResponse{}), nil
+	return &gatewayv1.DeleteTokenResponse{}, nil
 }

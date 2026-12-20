@@ -120,9 +120,8 @@ func (e exact) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// short turns an early end into io.ErrUnexpectedEOF, so a truncated zip never reads as complete.
 func short(err error) error {
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		return io.ErrUnexpectedEOF
 	}
 	return err

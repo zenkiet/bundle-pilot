@@ -3,6 +3,7 @@ package bundlefs
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/zenkiet/bundle-pilot/internal/domain"
 	"github.com/zenkiet/bundle-pilot/internal/gen/configv1"
+	"github.com/zenkiet/bundle-pilot/internal/infrastructure/mirror"
 )
 
 const (
@@ -35,7 +37,13 @@ func (s *Source) record(old *configv1.Config, oldAt time.Time, pb *configv1.Conf
 			return "", err
 		}
 	}
-	rev, err := s.writeRevision(time.Now(), by, note, pb)
+	now := time.Now().UTC()
+	if len(ids) > 0 {
+		if last, err := time.Parse(revisionID, ids[len(ids)-1]); err == nil && !now.After(last) {
+			now = last.Add(time.Nanosecond)
+		}
+	}
+	rev, err := s.writeRevision(now, by, note, pb)
 	if err != nil {
 		return "", err
 	}
@@ -56,7 +64,11 @@ func (s *Source) writeRevision(at time.Time, by, note string, pb *configv1.Confi
 		return "", err
 	}
 	id := at.UTC().Format(revisionID)
-	return id, s.root.WriteFile(path.Join(historyDir, id+".pb"), b, 0o600)
+	err = mirror.Replace(s.root, path.Join(historyDir, id+".pb"), 0o600, func(f *os.File) (time.Time, error) {
+		_, err := f.Write(b)
+		return time.Time{}, err
+	})
+	return id, err
 }
 
 // revisions are oldest first.
@@ -82,7 +94,7 @@ func (s *Source) History() ([]domain.Revision, error) {
 		if err != nil {
 			continue
 		}
-		cfg, err := domain.DecodeConfig(rev.Config, false)
+		cfg, err := domain.DecodeConfig(rev.Config)
 		if err != nil {
 			continue
 		}
@@ -98,7 +110,7 @@ func (s *Source) Revision(id string) (*configv1.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return domain.DecodeConfig(rev.Config, false)
+	return domain.DecodeConfig(rev.Config)
 }
 
 func (s *Source) readRevision(id string) (*configv1.Revision, error) {
