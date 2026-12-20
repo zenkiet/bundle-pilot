@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.6.1 - 2026-12-20
+#### ♻️ Code Refactoring
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>♻️ upgrade to Go 1.27.5, Connect v2, AES-GCM sessions, push watch, and tighten lifecycle - (442d6e9) - Zen Kiet
+
+- - -
+
 ## v0.6.0 - 2026-11-17
 #### 🚀 Features
 - (**api**) ✨ add source checks, config notes, issue events, token expiry, release tags and setup QR - (824ae48) - *zenkiet*
