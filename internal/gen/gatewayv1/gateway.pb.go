@@ -2856,9 +2856,10 @@ type Event struct {
 	Id int64                  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
 	At *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=at,proto3" json:"at,omitempty"`
 	// upload, upload_refused, delete, block, unblock, config, token_create, token_delete, reload,
-	// fetch or remove (the bucket sync), issue or issue_cleared (an Issue came or went).
+	// fetch or remove (the bucket sync), issue or issue_cleared (an Issue came or went), start (the
+	// gateway started).
 	Kind string `protobuf:"bytes,3,opt,name=kind,proto3" json:"kind,omitempty"`
-	// As WhoAmI names them, or "s3"; empty for issue events.
+	// As WhoAmI names them, or "s3"; empty for issue and start events.
 	By     string `protobuf:"bytes,4,opt,name=by,proto3" json:"by,omitempty"`
 	Bundle string `protobuf:"bytes,5,opt,name=bundle,proto3" json:"bundle,omitempty"`
 	Token  string `protobuf:"bytes,6,opt,name=token,proto3" json:"token,omitempty"`

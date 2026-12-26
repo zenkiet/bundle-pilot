@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zenkiet/bundle-pilot/internal/domain"
 	"github.com/zenkiet/bundle-pilot/internal/env"
 	"github.com/zenkiet/bundle-pilot/internal/handler"
 	"github.com/zenkiet/bundle-pilot/internal/infrastructure/bundlefs"
@@ -83,7 +85,6 @@ func run(cfg env.Config, log *slog.Logger) error {
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
 	srv := &http.Server{
-		Addr:              cfg.Addr,
 		Handler:           handler.New(cat, cfg.Origins, log, ctx.Done()),
 		Protocols:         &protocols,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -93,8 +94,13 @@ func run(cfg env.Config, log *slog.Logger) error {
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return err
+	}
+	cat.Record(domain.Event{Kind: "start"})
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
+	go func() { errc <- srv.Serve(ln) }()
 	log.Info("listening", "addr", cfg.Addr, "dist", cfg.Dist)
 
 	select {
