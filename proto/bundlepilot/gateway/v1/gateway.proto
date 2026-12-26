@@ -388,9 +388,10 @@ message Event {
   int64 id = 1;
   google.protobuf.Timestamp at = 2;
   // upload, upload_refused, delete, block, unblock, config, token_create, token_delete, reload,
-  // fetch or remove (the bucket sync), issue or issue_cleared (an Issue came or went).
+  // fetch or remove (the bucket sync), issue or issue_cleared (an Issue came or went), start (the
+  // gateway started).
   string kind = 3;
-  // As WhoAmI names them, or "s3"; empty for issue events.
+  // As WhoAmI names them, or "s3"; empty for issue and start events.
   string by = 4;
   string bundle = 5;
   string token = 6;
